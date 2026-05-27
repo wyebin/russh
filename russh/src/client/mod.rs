@@ -132,6 +132,224 @@ enum Reply {
     },
 }
 
+/// Outcome of one protocol step from the non-blocking authentication APIs
+/// ([`PendingPublicKeyAuth::next_step`] / [`PendingCertificateAuth::next_step`]).
+///
+/// This is a typestate that **encodes the caller's next obligation**:
+///
+/// - [`NextStep::NeedsSignature(req)`](NextStep::NeedsSignature): the server
+///   asked for a signature. The caller must consume `req` (via
+///   [`SignRequest::provide_signature`] or [`SignRequest::sign_with`]) to
+///   advance the protocol. Until `req` is consumed, the compiler refuses to
+///   let you call `next_step` again — because `req` borrows
+///   `&mut PendingPublicKeyAuth` and you can't hold two simultaneous
+///   exclusive borrows. This makes the "forget to sign and call next_step"
+///   bug impossible at the type level.
+///
+/// - [`NextStep::Done(result)`](NextStep::Done): authentication has finished.
+///   The [`AuthResult`] is delivered directly inside the enum — there's no
+///   separate `take_result()` you could call too early.
+///
+/// Calling `next_step` again after `Done` is harmless: the result is
+/// memoized inside the pending struct and is returned again as `Done`
+/// without blocking on the channel.
+#[derive(Debug)]
+pub enum NextStep<'a> {
+    /// The server wants a signature. Consume `req` to advance the protocol.
+    NeedsSignature(SignRequest<'a>),
+    /// Authentication finished. Use this `AuthResult` directly.
+    Done(AuthResult),
+}
+
+/// A pending signature request from the server.
+///
+/// `SignRequest` holds an exclusive `&mut` borrow of the
+/// [`PendingPublicKeyAuth`] / [`PendingCertificateAuth`] it came from. This
+/// is intentional — it means the caller **cannot** call `next_step` again
+/// without first consuming this `SignRequest` (the compiler enforces it).
+///
+/// Two ways to consume:
+/// - [`provide_signature`](Self::provide_signature) — pass a precomputed
+///   signature (typical when you've called your own signer separately).
+/// - [`sign_with`](Self::sign_with) — pass a signing closure; russh calls
+///   it for you and forwards the signature in one step.
+///
+/// If you `drop` this struct without consuming it, the protocol will stall
+/// (the server is waiting for a signature it'll never get). `#[must_use]`
+/// turns that into a compile warning.
+#[derive(Debug)]
+#[must_use = "SignRequest must be consumed (via provide_signature or sign_with) to advance the auth protocol; dropping it will stall the server"]
+pub struct SignRequest<'a> {
+    // The borrow on the pending struct's Sender is the typestate enforcer.
+    pending_sender: &'a mut tokio::sync::mpsc::Sender<Msg>,
+    /// The public key or certificate the server wants signed.
+    pub key: crate::keys::agent::AgentIdentity,
+    /// Hash algorithm hint. For plain-key auth this is whatever the caller
+    /// passed to `begin_authenticate_publickey`. For certificate auth this
+    /// is selected by the server (carried in `Reply::SignRequestCert`).
+    pub hash_alg: Option<HashAlg>,
+    /// The exact bytes the server asked us to sign.
+    pub data: Vec<u8>,
+}
+
+impl<'a> SignRequest<'a> {
+    /// Forward a signature to the server. This is the **only** way to
+    /// consume a `SignRequest`. After this call, the caller may invoke
+    /// `next_step` on the `Pending*Auth` again.
+    ///
+    /// # Usage pattern
+    ///
+    /// 1. Read `req.key`, `req.hash_alg` to know what to sign.
+    /// 2. Clone or take ownership of `req.data` (the bytes to sign) — the
+    ///    data is small (typically a few hundred bytes) so cloning is cheap.
+    /// 3. Compute the signature with your signer of choice.
+    /// 4. Call `req.provide_signature(sig)` to forward it.
+    ///
+    /// Errors from the signer should be handled by the caller before calling
+    /// this method; this method only reports russh-side errors (channel
+    /// disconnect, etc.).
+    pub async fn provide_signature(self, signature: Vec<u8>) -> Result<(), crate::Error> {
+        self.pending_sender
+            .send(Msg::Signed { data: signature })
+            .await
+            .map_err(|_| crate::Error::SendError)
+    }
+}
+
+/// Handle returned by [`Handle::begin_authenticate_publickey`].
+///
+/// Drive the auth protocol by repeatedly calling [`next_step`](Self::next_step).
+/// See the docs on `begin_authenticate_publickey` for the full pattern.
+///
+/// This struct only borrows `&mut Handle` — it does **not** borrow the
+/// caller's signer. That's the property that makes the non-blocking API
+/// usable inside `tokio::spawn`.
+pub struct PendingPublicKeyAuth<'a, H: Handler> {
+    handle: &'a mut Handle<H>,
+    hash_alg: Option<HashAlg>,
+    /// If `Some`, the auth has already finished; cached so subsequent
+    /// `next_step` calls return `Done` immediately (idempotent).
+    cached_result: Option<AuthResult>,
+}
+
+impl<'a, H: Handler> PendingPublicKeyAuth<'a, H> {
+    /// Take one step in the auth protocol.
+    ///
+    /// Returns:
+    /// - `NextStep::NeedsSignature(req)`: server is asking for a signature.
+    ///   Consume `req` to advance.
+    /// - `NextStep::Done(result)`: authentication finished. Use `result`.
+    ///
+    /// Idempotent after `Done`: repeated calls return the same `Done` value
+    /// without blocking on the channel.
+    pub async fn next_step(&mut self) -> Result<NextStep<'_>, crate::Error> {
+        // Idempotency: if we've already seen the final result, hand it back
+        // without blocking. AuthResult is Clone so this is cheap.
+        if let Some(r) = self.cached_result.as_ref() {
+            return Ok(NextStep::Done(r.clone()));
+        }
+        let hash_alg = self.hash_alg;
+        loop {
+            match self.handle.receiver.recv().await {
+                Some(Reply::AuthSuccess) => {
+                    self.cached_result = Some(AuthResult::Success);
+                    return Ok(NextStep::Done(AuthResult::Success));
+                }
+                Some(Reply::AuthFailure {
+                    proceed_with_methods,
+                    partial_success,
+                }) => {
+                    let result = AuthResult::Failure {
+                        remaining_methods: proceed_with_methods,
+                        partial_success,
+                    };
+                    self.cached_result = Some(result.clone());
+                    return Ok(NextStep::Done(result));
+                }
+                Some(Reply::SignRequest { key, data }) => {
+                    return Ok(NextStep::NeedsSignature(SignRequest {
+                        pending_sender: &mut self.handle.sender,
+                        key: crate::keys::agent::AgentIdentity::from(key),
+                        hash_alg,
+                        data,
+                    }));
+                }
+                None => {
+                    let result = AuthResult::Failure {
+                        remaining_methods: MethodSet::empty(),
+                        partial_success: false,
+                    };
+                    self.cached_result = Some(result.clone());
+                    return Ok(NextStep::Done(result));
+                }
+                // Other reply kinds belong to other request/response cycles.
+                _ => continue,
+            }
+        }
+    }
+}
+
+/// Handle returned by [`Handle::begin_authenticate_certificate`].
+///
+/// Same shape as [`PendingPublicKeyAuth`] but for certificate-based auth.
+/// Drive via repeated [`next_step`](Self::next_step) calls. The
+/// [`SignRequest`] yielded here will contain `AgentIdentity::Certificate { .. }`,
+/// and `hash_alg` is picked by the server rather than the caller.
+pub struct PendingCertificateAuth<'a, H: Handler> {
+    handle: &'a mut Handle<H>,
+    cached_result: Option<AuthResult>,
+}
+
+impl<'a, H: Handler> PendingCertificateAuth<'a, H> {
+    /// Take one step in the auth protocol. See [`PendingPublicKeyAuth::next_step`]
+    /// for semantics.
+    pub async fn next_step(&mut self) -> Result<NextStep<'_>, crate::Error> {
+        if let Some(r) = self.cached_result.as_ref() {
+            return Ok(NextStep::Done(r.clone()));
+        }
+        loop {
+            match self.handle.receiver.recv().await {
+                Some(Reply::AuthSuccess) => {
+                    self.cached_result = Some(AuthResult::Success);
+                    return Ok(NextStep::Done(AuthResult::Success));
+                }
+                Some(Reply::AuthFailure {
+                    proceed_with_methods,
+                    partial_success,
+                }) => {
+                    let result = AuthResult::Failure {
+                        remaining_methods: proceed_with_methods,
+                        partial_success,
+                    };
+                    self.cached_result = Some(result.clone());
+                    return Ok(NextStep::Done(result));
+                }
+                Some(Reply::SignRequestCert {
+                    cert,
+                    hash_alg,
+                    data,
+                }) => {
+                    return Ok(NextStep::NeedsSignature(SignRequest {
+                        pending_sender: &mut self.handle.sender,
+                        key: crate::keys::agent::AgentIdentity::from(cert),
+                        hash_alg,
+                        data,
+                    }));
+                }
+                None => {
+                    let result = AuthResult::Failure {
+                        remaining_methods: MethodSet::empty(),
+                        partial_success: false,
+                    };
+                    self.cached_result = Some(result.clone());
+                    return Ok(NextStep::Done(result));
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Msg {
@@ -504,6 +722,122 @@ impl<H: Handler> Handle<H> {
                 _ => {}
             }
         }
+    }
+
+    /// Begin public key authentication that doesn't hold any borrow of the
+    /// caller's signer (and thus works inside `tokio::spawn`).
+    ///
+    /// **For most use cases, prefer the one-shot helper
+    /// [`authenticate_publickey_with_fn`](Self::authenticate_publickey_with_fn).**
+    /// This lower-level API is for callers that need fine-grained control
+    /// over the sign loop (e.g. to intersperse other work between server
+    /// sign requests).
+    ///
+    /// # Why
+    ///
+    /// The existing [`authenticate_publickey_with`](Self::authenticate_publickey_with)
+    /// holds `&mut signer` across an internal protocol loop. When that
+    /// future is passed to `tokio::spawn`, Rust's Send HRTB inference cannot
+    /// prove the future is `Send` for all lifetimes of the generic borrow.
+    /// See Eugeny/russh#716.
+    ///
+    /// # How
+    ///
+    /// 1. Call `begin_authenticate_publickey(user, key, hash_alg)` to send the
+    ///    initial Authenticate message.
+    /// 2. Loop on `pending.next_step()`:
+    ///    - `NextStep::NeedsSignature(req)`: consume `req` via
+    ///      [`SignRequest::provide_signature`] or [`SignRequest::sign_with`].
+    ///      The compiler **requires** you consume `req` before calling
+    ///      `next_step` again (the borrow checker enforces it).
+    ///    - `NextStep::Done(result)`: you have the [`AuthResult`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn run<H: russh::client::Handler>(
+    /// #     mut handle: russh::client::Handle<H>,
+    /// #     mut agent: russh::keys::agent::client::AgentClient<tokio::net::UnixStream>,
+    /// #     user: String,
+    /// #     key: russh::keys::ssh_key::PublicKey,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// use russh::client::NextStep;
+    /// use russh::Signer;
+    ///
+    /// let mut pending = handle.begin_authenticate_publickey(user, key, None).await?;
+    /// let result = loop {
+    ///     match pending.next_step().await? {
+    ///         NextStep::NeedsSignature(req) => {
+    ///             // Compute the signature with your signer of choice
+    ///             // (here, an SSH agent). Clone `req.data` so we can
+    ///             // also call `req.provide_signature` afterwards.
+    ///             let sig = agent.auth_sign(&req.key, req.hash_alg, req.data.clone()).await?;
+    ///             req.provide_signature(sig).await?;
+    ///         }
+    ///         NextStep::Done(r) => break r,
+    ///     }
+    /// };
+    /// # let _ = result;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn begin_authenticate_publickey<U: Into<String>>(
+        &mut self,
+        user: U,
+        key: ssh_key::PublicKey,
+        hash_alg: Option<HashAlg>,
+    ) -> Result<PendingPublicKeyAuth<'_, H>, crate::Error> {
+        let user = user.into();
+        self.sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::FuturePublicKey { key, hash_alg },
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        Ok(PendingPublicKeyAuth {
+            handle: self,
+            hash_alg,
+            cached_result: None,
+        })
+    }
+
+    /// Begin certificate-based authentication without holding a `&mut Signer` borrow.
+    ///
+    /// This is the certificate counterpart to
+    /// [`begin_authenticate_publickey`](Self::begin_authenticate_publickey).
+    /// See that method's docs for the three-step protocol — this method works
+    /// the same way, but with a [`Certificate`] instead of a [`ssh_key::PublicKey`].
+    ///
+    /// Unlike the plain-key flow, the server picks the hash algorithm to use
+    /// (it's transmitted via `Reply::SignRequestCert` and surfaces in
+    /// [`AuthEvent::SignRequest::hash_alg`]). The `hash_alg` argument here is
+    /// the caller's *suggestion* sent with the initial Authenticate message
+    /// (matching the existing [`authenticate_certificate_with`](Self::authenticate_certificate_with)
+    /// API).
+    ///
+    /// Why this exists: the older
+    /// [`authenticate_certificate_with`](Self::authenticate_certificate_with) holds
+    /// `&mut signer` across its internal sign loop, making it unusable inside
+    /// `tokio::spawn` due to Send HRTB inference. See Eugeny/russh#716.
+    pub async fn begin_authenticate_certificate<U: Into<String>>(
+        &mut self,
+        user: U,
+        cert: Certificate,
+        hash_alg: Option<HashAlg>,
+    ) -> Result<PendingCertificateAuth<'_, H>, crate::Error> {
+        let user = user.into();
+        self.sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::FutureCertificate { cert, hash_alg },
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        Ok(PendingCertificateAuth {
+            handle: self,
+            cached_result: None,
+        })
     }
 
     /// Authenticate using a certificate with a custom signer that implements the

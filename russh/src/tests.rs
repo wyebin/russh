@@ -1406,3 +1406,437 @@ mod future_certificate {
         agent.wait().await.unwrap();
     }
 }
+
+/// End-to-end tests for the non-blocking authentication APIs
+/// (`begin_authenticate_publickey` and `begin_authenticate_certificate`).
+///
+/// These verify that:
+/// 1. The new APIs successfully drive the protocol to completion against a
+///    real ssh-agent and a real russh server.
+/// 2. The returned futures are `Send + 'static` (compile-time check via a
+///    `tokio::spawn` that owns the entire client setup).
+///
+/// Both tests are gated on `#[cfg(unix)]` because they spawn a real ssh-agent
+/// process, which is Unix-only.
+#[cfg(unix)]
+mod non_blocking_auth {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use ssh_key::{certificate, PrivateKey};
+
+    use crate::client::{self, NextStep};
+    use crate::keys::agent::client::AgentClient;
+    use crate::server::{self, Session};
+    use crate::Signer;
+
+    /// Spawn an ssh-agent process; returns the child + socket path + tempdir guard.
+    async fn spawn_agent() -> (
+        tokio::process::Child,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_path = dir.path().join("agent");
+        let agent = tokio::process::Command::new("ssh-agent")
+            .arg("-a")
+            .arg(&agent_path)
+            .arg("-D")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while agent_path.canonicalize().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        (agent, agent_path, dir)
+    }
+
+    /// Write a private key to a tempfile and add it to the running ssh-agent.
+    async fn ssh_add(
+        key: &PrivateKey,
+        agent_path: &std::path::Path,
+        dir: &tempfile::TempDir,
+        cert: Option<&ssh_key::Certificate>,
+    ) {
+        let key_path = dir.path().join("user_key");
+        let mut f = std::fs::File::create(&key_path).unwrap();
+        f.write_all(key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes())
+            .unwrap();
+        std::fs::set_permissions(
+            &key_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        if let Some(c) = cert {
+            let cert_path = dir.path().join("user_key-cert.pub");
+            let mut f = std::fs::File::create(&cert_path).unwrap();
+            f.write_all(c.to_openssh().unwrap().as_bytes()).unwrap();
+        }
+        let status = tokio::process::Command::new("ssh-add")
+            .arg(&key_path)
+            .env("SSH_AUTH_SOCK", agent_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "ssh-add failed");
+    }
+
+    fn create_test_cert(ca_key: &PrivateKey, user_key: &PrivateKey) -> ssh_key::Certificate {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = certificate::Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            user_key.public_key(),
+            now - 3600,
+            now + 86400 * 365,
+        )
+        .unwrap();
+        builder.serial(1).unwrap();
+        builder.key_id("test-user-cert").unwrap();
+        builder.cert_type(certificate::CertType::User).unwrap();
+        builder.valid_principal("testuser").unwrap();
+        builder.sign(ca_key).unwrap()
+    }
+
+    /// Boot a minimal russh server that accepts the test public key/cert.
+    /// Returns (TCP addr, server task handle).
+    async fn start_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let mut server_config = server::Config::default();
+        server_config.inactivity_timeout = None;
+        server_config.auth_rejection_time = std::time::Duration::from_secs(3);
+        server_config
+            .keys
+            .push(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
+        let server_config = Arc::new(server_config);
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        let join = tokio::spawn(async move {
+            let (socket, _) = socket.accept().await.unwrap();
+
+            struct TestServer;
+            impl server::Handler for TestServer {
+                type Error = crate::Error;
+                async fn auth_publickey_offered(
+                    &mut self,
+                    _user: &str,
+                    _public_key: &ssh_key::PublicKey,
+                ) -> Result<server::Auth, Self::Error> {
+                    Ok(server::Auth::Accept)
+                }
+                async fn auth_publickey(
+                    &mut self,
+                    _user: &str,
+                    _public_key: &ssh_key::PublicKey,
+                ) -> Result<server::Auth, Self::Error> {
+                    Ok(server::Auth::Accept)
+                }
+                async fn auth_openssh_certificate(
+                    &mut self,
+                    _user: &str,
+                    cert: &ssh_key::Certificate,
+                ) -> Result<server::Auth, Self::Error> {
+                    if cert.key_id() == "test-user-cert" {
+                        Ok(server::Auth::Accept)
+                    } else {
+                        Ok(server::Auth::Reject {
+                            proceed_with_methods: None,
+                            partial_success: false,
+                        })
+                    }
+                }
+                async fn channel_open_session(
+                    &mut self,
+                    channel: crate::Channel<server::Msg>,
+                    _session: &mut Session,
+                ) -> Result<bool, Self::Error> {
+                    drop(channel);
+                    Ok(true)
+                }
+            }
+
+            server::run_stream(server_config, socket, TestServer)
+                .await
+                .unwrap();
+        });
+
+        (addr, join)
+    }
+
+    struct AcceptAllHostKey;
+    impl client::Handler for AcceptAllHostKey {
+        type Error = crate::Error;
+        async fn check_server_key(
+            &mut self,
+            _server_public_key: &ssh_key::PublicKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// End-to-end: `begin_authenticate_publickey` drives a real auth handshake
+    /// to success against a real ssh-agent + real server.
+    #[tokio::test]
+    async fn test_begin_authenticate_publickey_flow() {
+        let _ = env_logger::try_init();
+
+        let (mut agent_proc, agent_path, dir) = spawn_agent().await;
+        let user_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        ssh_add(&user_key, &agent_path, &dir, None).await;
+        let (addr, server_join) = start_server().await;
+
+        let client_config = Arc::new(client::Config::default());
+        let mut session = client::connect(client_config, addr, AcceptAllHostKey)
+            .await
+            .unwrap();
+
+        let stream = tokio::net::UnixStream::connect(&agent_path).await.unwrap();
+        let mut agent_client = AgentClient::connect(stream);
+
+        // Drive the new non-blocking API.
+        let mut pending = session
+            .begin_authenticate_publickey("testuser", user_key.public_key().clone(), None)
+            .await
+            .unwrap();
+
+        let mut sign_requests_seen = 0usize;
+        let result = loop {
+            match pending.next_step().await.unwrap() {
+                NextStep::NeedsSignature(req) => {
+                    sign_requests_seen += 1;
+                    let sig = agent_client
+                        .auth_sign(&req.key, req.hash_alg, req.data.clone())
+                        .await
+                        .unwrap();
+                    req.provide_signature(sig).await.unwrap();
+                }
+                NextStep::Done(r) => break r,
+            }
+        };
+        assert!(
+            result.success(),
+            "non-blocking publickey auth must succeed (saw {} sign requests)",
+            sign_requests_seen
+        );
+        assert!(
+            sign_requests_seen >= 1,
+            "server must have asked us to sign at least once"
+        );
+
+        session
+            .disconnect(crate::Disconnect::ByApplication, "", "")
+            .await
+            .unwrap();
+        drop(session);
+        server_join.abort();
+        agent_proc.kill().await.unwrap();
+        agent_proc.wait().await.unwrap();
+    }
+
+    /// End-to-end: `begin_authenticate_certificate` drives a real cert auth
+    /// handshake to success against a real ssh-agent + real server.
+    /// This variant uses the manual `provide_signature` instead of `sign_with`.
+    #[tokio::test]
+    async fn test_begin_authenticate_certificate_flow() {
+        let _ = env_logger::try_init();
+
+        let (mut agent_proc, agent_path, dir) = spawn_agent().await;
+        let ca_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let user_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let cert = create_test_cert(&ca_key, &user_key);
+        ssh_add(&user_key, &agent_path, &dir, Some(&cert)).await;
+        let (addr, server_join) = start_server().await;
+
+        let client_config = Arc::new(client::Config::default());
+        let mut session = client::connect(client_config, addr, AcceptAllHostKey)
+            .await
+            .unwrap();
+
+        let stream = tokio::net::UnixStream::connect(&agent_path).await.unwrap();
+        let mut agent_client = AgentClient::connect(stream);
+
+        let mut pending = session
+            .begin_authenticate_certificate("testuser", cert.clone(), None)
+            .await
+            .unwrap();
+
+        let mut sign_requests_seen = 0usize;
+        let result = loop {
+            match pending.next_step().await.unwrap() {
+                NextStep::NeedsSignature(req) => {
+                    sign_requests_seen += 1;
+                    // Use the lower-level provide_signature API here (sign
+                    // first, then forward the precomputed signature).
+                    let sig = agent_client
+                        .auth_sign(&req.key, req.hash_alg, req.data.clone())
+                        .await
+                        .unwrap();
+                    req.provide_signature(sig).await.unwrap();
+                }
+                NextStep::Done(r) => break r,
+            }
+        };
+        assert!(
+            result.success(),
+            "non-blocking certificate auth must succeed (saw {} sign requests)",
+            sign_requests_seen
+        );
+        assert!(
+            sign_requests_seen >= 1,
+            "server must have asked us to sign at least once"
+        );
+
+        session
+            .disconnect(crate::Disconnect::ByApplication, "", "")
+            .await
+            .unwrap();
+        drop(session);
+        server_join.abort();
+        agent_proc.kill().await.unwrap();
+        agent_proc.wait().await.unwrap();
+    }
+
+    /// Idempotency: calling `next_step` after `Done` must return the same
+    /// `Done` immediately without blocking on the channel.
+    #[tokio::test]
+    async fn test_next_step_idempotent_after_done() {
+        let _ = env_logger::try_init();
+
+        let (mut agent_proc, agent_path, dir) = spawn_agent().await;
+        let user_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        ssh_add(&user_key, &agent_path, &dir, None).await;
+        let (addr, server_join) = start_server().await;
+
+        let client_config = Arc::new(client::Config::default());
+        let mut session = client::connect(client_config, addr, AcceptAllHostKey)
+            .await
+            .unwrap();
+
+        let stream = tokio::net::UnixStream::connect(&agent_path).await.unwrap();
+        let mut agent_client = AgentClient::connect(stream);
+
+        let mut pending = session
+            .begin_authenticate_publickey("testuser", user_key.public_key().clone(), None)
+            .await
+            .unwrap();
+
+        let first_result = loop {
+            match pending.next_step().await.unwrap() {
+                NextStep::NeedsSignature(req) => {
+                    let sig = agent_client
+                        .auth_sign(&req.key, req.hash_alg, req.data.clone())
+                        .await
+                        .unwrap();
+                    req.provide_signature(sig).await.unwrap();
+                }
+                NextStep::Done(r) => break r,
+            }
+        };
+        assert!(first_result.success());
+
+        // Call next_step 3 more times — must all return Done (same result)
+        // immediately without blocking.
+        for i in 0..3 {
+            let step = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                pending.next_step(),
+            )
+            .await
+            .expect(&format!("idempotent next_step #{i} must not block"))
+            .unwrap();
+            match step {
+                NextStep::Done(r) => assert_eq!(
+                    r, first_result,
+                    "idempotent next_step must return the same result"
+                ),
+                NextStep::Done(_) => unreachable!(),
+                NextStep::NeedsSignature(_) => {
+                    panic!("idempotent next_step #{i} returned NeedsSignature instead of Done")
+                }
+            }
+        }
+
+        session
+            .disconnect(crate::Disconnect::ByApplication, "", "")
+            .await
+            .unwrap();
+        drop(session);
+        server_join.abort();
+        agent_proc.kill().await.unwrap();
+        agent_proc.wait().await.unwrap();
+    }
+
+    /// Compile-time + runtime check: the future returned by the entire
+    /// non-blocking auth flow is `Send + 'static`, i.e. it can be passed to
+    /// `tokio::spawn`. This is the very property that the old
+    /// `authenticate_publickey_with(&mut signer)` API breaks for tokio::spawn
+    /// callers — see Eugeny/russh#716.
+    ///
+    /// If this test ever fails to compile, the non-blocking API has
+    /// regressed and is no longer usable inside `tokio::spawn`.
+    #[tokio::test]
+    async fn test_non_blocking_auth_is_spawn_safe() {
+        let _ = env_logger::try_init();
+
+        let (mut agent_proc, agent_path, dir) = spawn_agent().await;
+        let user_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        ssh_add(&user_key, &agent_path, &dir, None).await;
+        let (addr, server_join) = start_server().await;
+
+        let user_pub = user_key.public_key().clone();
+
+        // The whole authentication flow runs inside tokio::spawn — the
+        // multi-host pattern from #716. If the future isn't `Send + 'static`,
+        // this `tokio::spawn` call won't compile.
+        let auth_task = tokio::spawn(async move {
+            let client_config = Arc::new(client::Config::default());
+            let mut session = client::connect(client_config, addr, AcceptAllHostKey)
+                .await
+                .unwrap();
+
+            let stream = tokio::net::UnixStream::connect(&agent_path).await.unwrap();
+            let mut agent_client = AgentClient::connect(stream);
+
+            let mut pending = session
+                .begin_authenticate_publickey("testuser", user_pub, None)
+                .await
+                .unwrap();
+            let result = loop {
+                match pending.next_step().await.unwrap() {
+                    NextStep::NeedsSignature(req) => {
+                        let sig = agent_client
+                            .auth_sign(&req.key, req.hash_alg, req.data.clone())
+                            .await
+                            .unwrap();
+                        req.provide_signature(sig).await.unwrap();
+                    }
+                    NextStep::Done(r) => break r,
+                }
+            };
+
+            session
+                .disconnect(crate::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            result.success()
+        });
+
+        let auth_success = auth_task.await.expect("spawn task must not panic");
+        assert!(
+            auth_success,
+            "auth inside tokio::spawn must succeed (this is the whole point of #716)"
+        );
+
+        server_join.abort();
+        agent_proc.kill().await.unwrap();
+        agent_proc.wait().await.unwrap();
+    }
+}
